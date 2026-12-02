@@ -67,12 +67,6 @@ func (a *AdminServiceImpl) triggerWorkflowV1(ctx context.Context, req *v1contrac
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("Invalid request: %s", err))
 	}
 
-	err = a.generateExternalIds(ctx, tenantId, []*v1.WorkflowNameTriggerOpts{opt})
-
-	if err != nil {
-		return nil, fmt.Errorf("could not generate external ids: %w", err)
-	}
-
 	idempotencyKeyCollisions, err := a.ingest(
 		ctx,
 		tenantId,
@@ -145,12 +139,6 @@ func (a *AdminServiceImpl) bulkTriggerWorkflowV1(ctx context.Context, req *contr
 		}
 
 		opts[i] = opt
-	}
-
-	err := a.generateExternalIds(ctx, tenantId, opts)
-
-	if err != nil {
-		return nil, fmt.Errorf("could not generate external ids: %w", err)
 	}
 
 	idempotencyKeyCollisions, err := a.ingest(
@@ -282,6 +270,21 @@ func (i *AdminServiceImpl) generateExternalIds(ctx context.Context, tenantId uui
 }
 
 func (i *AdminServiceImpl) ingest(ctx context.Context, tenantId uuid.UUID, opts ...*v1.WorkflowNameTriggerOpts) ([]v1.IdempotencyCollision, error) {
+	for _, opt := range opts {
+		if opt.ParentExternalId != nil && opt.ChildIndex != nil {
+			// The child reservation and run must become visible together.
+			collisions, err := i.tw.TriggerFromWorkflowNamesWaiting(ctx, tenantId, opts)
+			var missing *v1.ErrNamesNotFound
+			if errors.As(err, &missing) {
+				return nil, connect.NewError(connect.CodeInvalidArgument, missing)
+			}
+			return collisions, err
+		}
+	}
+	if err := i.generateExternalIds(ctx, tenantId, opts); err != nil {
+		return nil, fmt.Errorf("could not generate external ids: %w", err)
+	}
+
 	optsToSend := make([]*v1.WorkflowNameTriggerOpts, 0)
 
 	for _, opt := range opts {

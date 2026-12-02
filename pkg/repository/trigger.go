@@ -481,11 +481,27 @@ func (s *sharedRepository) appendOperatorDAGs(
 	return dags
 }
 
-func (s *sharedRepository) triggerFromWorkflowNames(ctx context.Context, tx *OptimisticTx, tenantId uuid.UUID, opts []*WorkflowNameTriggerOpts) ([]*V1TaskWithPayload, []*DAGWithData, []IdempotencyCollision, []CELEvaluationFailure, []StorePayloadOpts, error) {
+func (s *sharedRepository) triggerFromWorkflowNames(ctx context.Context, tx *OptimisticTx, tenantId uuid.UUID, opts []*WorkflowNameTriggerOpts, checkNames bool) ([]*V1TaskWithPayload, []*DAGWithData, []IdempotencyCollision, []CELEvaluationFailure, []StorePayloadOpts, error) {
 	triggerOpts, err := s.prepareTriggerFromWorkflowNames(ctx, tx.tx, tenantId, opts)
 
 	if err != nil {
 		return nil, nil, nil, nil, nil, fmt.Errorf("failed to prepare trigger from workflow names: %w", err)
+	}
+
+	if checkNames {
+		resolved := make(map[uuid.UUID]bool, len(triggerOpts))
+		for _, opt := range triggerOpts {
+			resolved[opt.externalId] = true
+		}
+		var missing []string
+		for _, opt := range opts {
+			if !resolved[opt.ExternalId] {
+				missing = append(missing, opt.WorkflowName)
+			}
+		}
+		if len(missing) > 0 {
+			return nil, nil, nil, nil, nil, &ErrNamesNotFound{Names: missing}
+		}
 	}
 
 	tasks, dags, idempotencyKeyCollisions, celEvaluationFailures, storePayloadOpts, operatorDagTuples, err := s.triggerWorkflowsCore(ctx, tx, tenantId, triggerOpts, nil)
@@ -508,7 +524,15 @@ func (r *TriggerRepositoryImpl) TriggerFromWorkflowNames(ctx context.Context, te
 
 	defer tx.Rollback()
 
-	tasks, dags, idempotencyKeyCollisions, celEvaluationFailures, storePayloadOpts, err := r.triggerFromWorkflowNames(ctx, tx, tenantId, opts)
+	pending, checkNames, err := r.resolveChildSpawns(ctx, tx.tx, tenantId, opts)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if len(pending) == 0 {
+		return nil, nil, nil, nil, nil
+	}
+
+	tasks, dags, idempotencyKeyCollisions, celEvaluationFailures, storePayloadOpts, err := r.triggerFromWorkflowNames(ctx, tx, tenantId, pending, checkNames)
 
 	if err != nil {
 		return nil, nil, nil, nil, err

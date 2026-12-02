@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/hatchet-dev/hatchet/internal/enumerables"
@@ -318,4 +319,104 @@ func (s *sharedRepository) generateExternalIdsForChildWorkflows(ctx context.Cont
 	}
 
 	return nil
+}
+
+func (s *sharedRepository) resolveChildSpawns(
+	ctx context.Context, tx sqlcv1.DBTX, tenantId uuid.UUID, opts []*WorkflowNameTriggerOpts,
+) (pending []*WorkflowNameTriggerOpts, checkNames bool, err error) {
+	var parentIds []uuid.UUID
+	var unreserved []*WorkflowNameTriggerOpts
+	spawns := make(map[string]*WorkflowNameTriggerOpts)
+	repeated := make(map[*WorkflowNameTriggerOpts]*WorkflowNameTriggerOpts)
+
+	for _, opt := range opts {
+		key := opt.childSpawnKey()
+		if key == "" {
+			continue
+		}
+		parentIds = append(parentIds, *opt.ParentExternalId)
+		if opt.ExternalId != uuid.Nil {
+			// Messages queued before a synchronous trigger may carry a reservation.
+			continue
+		}
+		checkNames = true
+		if first, ok := spawns[key]; ok {
+			repeated[opt] = first
+			continue
+		}
+		spawns[key] = opt
+		unreserved = append(unreserved, opt)
+	}
+
+	if len(parentIds) == 0 {
+		return opts, false, nil
+	}
+
+	// Reserve and persist under the same transaction. Lock parents in a stable
+	// order so concurrent bulk requests cannot deadlock on these locks.
+	_, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(lock_key)
+		FROM (
+			SELECT DISTINCT hashtextextended('hatchet:child-spawn:' || $1::uuid::text || ':' || parent::text, 0) AS lock_key
+			FROM unnest($2::uuid[]) AS parent
+			ORDER BY lock_key
+		) AS parent_locks`, tenantId, parentIds)
+	if err != nil {
+		return nil, false, fmt.Errorf("lock child spawns: %w", err)
+	}
+
+	if len(unreserved) > 0 {
+		if err := s.generateExternalIdsForChildWorkflows(ctx, tx, tenantId, unreserved); err != nil {
+			return nil, false, err
+		}
+	}
+
+	childIds := make([]uuid.UUID, 0, len(parentIds))
+	for _, opt := range opts {
+		if opt.childSpawnKey() != "" && repeated[opt] == nil {
+			if opt.ExternalId == uuid.Nil {
+				return nil, false, fmt.Errorf("could not reserve a child run for parent %s", *opt.ParentExternalId)
+			}
+			childIds = append(childIds, opt.ExternalId)
+		}
+	}
+
+	rows, err := tx.Query(ctx, `SELECT external_id FROM v1_lookup_table
+		WHERE tenant_id = $1 AND external_id = ANY($2::uuid[])
+		UNION SELECT external_id FROM v1_lookup_table_olap
+		WHERE tenant_id = $1 AND external_id = ANY($2::uuid[])`, tenantId, childIds)
+	if err != nil {
+		return nil, false, fmt.Errorf("look up reserved child runs: %w", err)
+	}
+	existing, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil {
+		return nil, false, fmt.Errorf("read reserved child run IDs: %w", err)
+	}
+	seen := make(map[uuid.UUID]bool, len(existing))
+	for _, id := range existing {
+		seen[id] = true
+	}
+
+	pending = make([]*WorkflowNameTriggerOpts, 0, len(opts))
+	for _, opt := range opts {
+		if first := repeated[opt]; first != nil {
+			opt.ExternalId = first.ExternalId
+			opt.ShouldSkip = true
+			continue
+		}
+		if opt.childSpawnKey() == "" {
+			if opt.ExternalId == uuid.Nil {
+				opt.ExternalId = uuid.New()
+			}
+			pending = append(pending, opt)
+			continue
+		}
+
+		// Reuse a reservation's ID even when its workflow was never created.
+		opt.ShouldSkip = seen[opt.ExternalId]
+		if !opt.ShouldSkip {
+			pending = append(pending, opt)
+			seen[opt.ExternalId] = true
+		}
+	}
+	return pending, checkNames, nil
 }

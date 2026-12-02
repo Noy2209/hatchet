@@ -2313,7 +2313,7 @@ func (r *durableEventsRepository) TriggerPendingRunEntries(ctx context.Context, 
 		}
 	}
 
-	createdTasks, createdDags, _, celFailures, triggerStorePayloadOpts, err := r.triggerFromWorkflowNames(ctx, optTx, tenantId, triggerOpts)
+	createdTasks, createdDags, _, celFailures, triggerStorePayloadOpts, err := r.triggerFromWorkflowNames(ctx, optTx, tenantId, triggerOpts, false)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to trigger workflows: %w", err)
 	}
